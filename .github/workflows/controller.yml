@@ -1,0 +1,67 @@
+name: Run Hosting Controller Bot
+
+on:
+  workflow_dispatch:
+
+jobs:
+  controller:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout Controller Repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Dependencies & Cloudflared
+        run: |
+          pip install -r requirements.txt
+          sudo curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /usr/local/bin/cloudflared
+          sudo chmod +x /usr/local/bin/cloudflared
+
+      - name: Start Controller Bot with Dynamic Webhook Tunnel
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          GH_PAT: ${{ secrets.GH_PAT }}
+          ADMIN_IDS: ${{ secrets.ADMIN_IDS }}
+          PORT: "8080"
+        run: |
+          cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8080 > /tmp/ctrl_cf.log 2>&1 &
+          CF_PID=$!
+
+          CALLBACK_URL=""
+          for _ in $(seq 1 30); do
+            CALLBACK_URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/ctrl_cf.log | head -n 1 || true)
+            if [ -n "$CALLBACK_URL" ]; then
+              break
+            fi
+            sleep 1
+          done
+
+          rm -f /tmp/ctrl_cf.log
+          if [ -z "$CALLBACK_URL" ]; then
+            echo "Failed to obtain controller callback URL"
+            exit 1
+          fi
+
+          echo "::add-mask::$CALLBACK_URL"
+          export CALLBACK_URL="$CALLBACK_URL"
+
+          # Run bot for 5h 40m max, then exit cleanly for auto-restart step
+          timeout 20400 python main.py || true
+          kill "$CF_PID" 2>/dev/null || true
+
+      - name: Auto-Restart Controller Workflow
+        if: always() && !cancelled()
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: |
+          curl -fsS -X POST \
+            -H "Authorization: Bearer ${GH_PAT}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/controller.yml/dispatches" \
+            -d '{"ref":"main"}' || true

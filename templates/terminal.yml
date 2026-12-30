@@ -1,0 +1,134 @@
+name: Workspace Runtime
+
+on:
+  workflow_dispatch:
+    inputs:
+      session_token:
+        description: "One-time callback token"
+        required: true
+        type: string
+      callback_url:
+        description: "Controller webhook endpoint"
+        required: true
+        type: string
+      project_name:
+        description: "Workspace project name"
+        required: false
+        default: "main"
+        type: string
+
+jobs:
+  runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+
+    steps:
+      - name: Initialize Workspace
+        shell: bash
+        env:
+          SESSION_TOKEN: ${{ inputs.session_token }}
+          CALLBACK_URL: ${{ inputs.callback_url }}
+          RAW_PROJECT: ${{ inputs.project_name }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set +x
+          exec 3>&1
+          exec 1>/dev/null 2>&1
+
+          # Sanitize project name to prevent injection
+          SAFE_PROJECT=$(printf '%s' "$RAW_PROJECT" | tr -cd 'a-zA-Z0-9_-' | cut -c1-24)
+          if [ -z "$SAFE_PROJECT" ]; then
+            SAFE_PROJECT="main"
+          fi
+
+          # 1. Install base tools silently
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq tmux curl jq git python3-venv python3-pip
+          sudo curl -fsSL https://github.com/tsl0922/ttyd/releases/latest/download/ttyd.x86_64 -o /usr/local/bin/ttyd
+          sudo chmod +x /usr/local/bin/ttyd
+          sudo curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /usr/local/bin/cloudflared
+          sudo chmod +x /usr/local/bin/cloudflared
+
+          # 2. Create isolated non-root user (zero sudo access)
+          sudo useradd -m -s /bin/bash sandbox
+          sudo mkdir -p "/home/sandbox/${SAFE_PROJECT}"
+          sudo chown -R sandbox:sandbox /home/sandbox
+          sudo chmod 700 /home/runner /home/runner/work 2>/dev/null || true
+          sudo mount -o remount,hidepid=2 /proc 2>/dev/null || true
+
+          # 3. Generate random credentials and mask all sensitive values
+          TERM_USER="u$(openssl rand -hex 3)"
+          TERM_PASS="$(openssl rand -hex 8)"
+          echo "::add-mask::$TERM_USER" >&3
+          echo "::add-mask::$TERM_PASS" >&3
+          echo "::add-mask::$SESSION_TOKEN" >&3
+
+          # 4. Launch ttyd (-W writable) + tmux inside sandbox with wiped env
+          sudo -u sandbox env -i \
+            HOME=/home/sandbox \
+            USER=sandbox \
+            PATH=/home/sandbox/.local/bin:/usr/local/bin:/usr/bin:/bin \
+            TERM=xterm-256color \
+            ttyd -W -i 127.0.0.1 -p 7681 -c "${TERM_USER}:${TERM_PASS}" \
+            tmux new -A -s "${SAFE_PROJECT}" -c "/home/sandbox/${SAFE_PROJECT}" >/dev/null 2>&1 &
+          TTYD_PID=$!
+
+          # 5. Start TryCloudflare silently with root-only temp log
+          CF_LOG="$(mktemp)"
+          chmod 600 "$CF_LOG"
+          cloudflared tunnel --no-autoupdate --url http://127.0.0.1:7681 >"$CF_LOG" 2>&1 &
+          CF_PID=$!
+
+          TUNNEL_URL=""
+          for _ in $(seq 1 35); do
+            TUNNEL_URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$CF_LOG" | head -n 1 || true)
+            if [ -n "$TUNNEL_URL" ]; then
+              break
+            fi
+            sleep 1
+          done
+
+          # Delete tunnel log file immediately
+          rm -f "$CF_LOG"
+
+          if [ -z "$TUNNEL_URL" ]; then
+            echo "Session failed to initialize." >&3
+            exit 1
+          fi
+
+          echo "::add-mask::$TUNNEL_URL" >&3
+
+          # 6. Deliver terminal link & credentials to Controller Bot webhook
+          PAYLOAD=$(jq -nc \
+            --arg token "$SESSION_TOKEN" \
+            --arg url "$TUNNEL_URL" \
+            --arg user "$TERM_USER" \
+            --arg pass "$TERM_PASS" \
+            --argjson run_id "${RUN_ID}" \
+            '{token: $token, url: $url, user: $user, pass: $pass, run_id: $run_id}')
+
+          curl -fsS -X POST "${CALLBACK_URL}/callback" \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD" >/dev/null 2>&1
+
+          # Wipe sensitive variables from runner memory
+          unset TERM_USER TERM_PASS TUNNEL_URL SESSION_TOKEN PAYLOAD
+
+          echo "Workspace active." >&3
+
+          # 7. Keep-alive + lightweight abuse watchdog (~5h 35m max)
+          END_TIME=$(( $(date +%s) + 20100 ))
+          while [ "$(date +%s)" -lt "$END_TIME" ]; do
+            if ! kill -0 "$TTYD_PID" 2>/dev/null || ! kill -0 "$CF_PID" 2>/dev/null; then
+              break
+            fi
+
+            if pgrep -u sandbox -iE "xmrig|minerd|cpuminer|ethminer|lolminer|t-rex|masscan|zmap|hping3" >/dev/null 2>&1; then
+              sudo pkill -9 -u sandbox || true
+              kill -9 "$TTYD_PID" "$CF_PID" 2>/dev/null || true
+              echo "Session terminated by policy." >&3
+              exit 0
+            fi
+
+            sleep 15
+          done
